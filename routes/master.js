@@ -3,10 +3,14 @@ const router = express.Router();
 const db = require('../db');
 const { verifyToken, requireRole } = require('../middleware');
 
+
 router.post('/districts', verifyToken, requireRole('admin'), async (req, res) => {
-    const { name, division } = req.body;
+    const { district_name, division } = req.body;
     try {
-        const [result] = await db.execute('INSERT INTO district (name, division) VALUES (?, ?)', [name, division]);
+        const [result] = await db.execute(
+            'INSERT INTO district (district_name, division) VALUES (?, ?)',
+            [district_name, division]
+        );
         res.status(201).json({ message: 'District added', district_id: result.insertId });
     } catch (err) {
         res.status(400).json({ error: err.sqlMessage || err.message });
@@ -14,34 +18,44 @@ router.post('/districts', verifyToken, requireRole('admin'), async (req, res) =>
 });
 
 router.get('/districts', verifyToken, async (req, res) => {
-    const [rows] = await db.execute('SELECT * FROM district');
-    res.json(rows);
+    try {
+        const [rows] = await db.execute('SELECT * FROM district');
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ error: err.sqlMessage || err.message });
+    }
 });
 
+
 router.post('/crops', verifyToken, requireRole('admin'), async (req, res) => {
-    const { name, category, is_cold_storage, shelf_life_days } = req.body;
+    const { crop_name, category, requires_cold_chain, safe_min_c, safe_max_c } = req.body;
     try {
         const [result] = await db.execute(
-            'INSERT INTO crop_variety (name, category, is_cold_storage, shelf_life_days) VALUES (?, ?, ?, ?)',
-            [name, category, is_cold_storage || 0, shelf_life_days]
+            'INSERT INTO crop (crop_name, category, requires_cold_chain, safe_min_c, safe_max_c) VALUES (?, ?, ?, ?, ?)',
+            [crop_name, category, requires_cold_chain ? 1 : 0, safe_min_c ?? null, safe_max_c ?? null]
         );
-        res.status(201).json({ message: 'Crop variety added', crop_id: result.insertId });
+        res.status(201).json({ message: 'Crop added', crop_id: result.insertId });
     } catch (err) {
         res.status(400).json({ error: err.sqlMessage || err.message });
     }
 });
 
 router.get('/crops', verifyToken, async (req, res) => {
-    const [rows] = await db.execute('SELECT * FROM crop_variety');
-    res.json(rows);
+    try {
+        const [rows] = await db.execute('SELECT * FROM crop');
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ error: err.sqlMessage || err.message });
+    }
 });
 
+
 router.post('/warehouses', verifyToken, requireRole('admin'), async (req, res) => {
-    const { name, location, district_id, total_capacity, is_cold_storage } = req.body;
+    const { name, capacity, warehouse_type, district_id } = req.body;
     try {
         const [result] = await db.execute(
-            'INSERT INTO warehouse (name, location, district_id, total_capacity, is_cold_storage) VALUES (?, ?, ?, ?, ?)',
-            [name, location, district_id, total_capacity, is_cold_storage || 0]
+            'INSERT INTO warehouse (name, capacity, warehouse_type, district_id) VALUES (?, ?, ?, ?)',
+            [name, capacity, warehouse_type || 'regular', district_id]
         );
         res.status(201).json({ message: 'Warehouse added', warehouse_id: result.insertId });
     } catch (err) {
@@ -50,8 +64,12 @@ router.post('/warehouses', verifyToken, requireRole('admin'), async (req, res) =
 });
 
 router.get('/warehouses', verifyToken, async (req, res) => {
-    const [rows] = await db.execute('SELECT * FROM warehouse');
-    res.json(rows);
+    try {
+        const [rows] = await db.execute('SELECT * FROM warehouse');
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ error: err.sqlMessage || err.message });
+    }
 });
 
 module.exports = router;
