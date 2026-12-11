@@ -1,4 +1,4 @@
-﻿const express = require('express');
+const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -8,19 +8,20 @@ const { verifyToken, requireRole } = require('../middleware');
 const VALID_ROLES = [
     'admin',
     'collection_officer',
-    'quality_inspector',
     'subsidy_dealer',
     'warehouse_manager',
-    'logistics_officer',
-    'wholesaler'
+    'wholesaler',
+    'finance_officer',
+    'quality_inspector',
+    'dispatcher'
 ];
 
 // 1. Register User (Admin only)
 router.post('/register', verifyToken, requireRole('admin'), async (req, res) => {
     const { username, password, role, full_name, email } = req.body;
 
-    if (!username || !password || !role) {
-        return res.status(400).json({ error: 'username, password, and role are required' });
+    if (!username || !password || !role || !full_name || !email) {
+        return res.status(400).json({ error: 'username, password, role, full_name, and email are required' });
     }
     if (String(password).length < 6) {
         return res.status(400).json({ error: 'Password must be at least 6 characters long' });
@@ -33,7 +34,7 @@ router.post('/register', verifyToken, requireRole('admin'), async (req, res) => 
         const hashedPassword = await bcrypt.hash(password, 10);
         const [result] = await db.execute(
             'INSERT INTO app_user (username, password_hash, role, full_name, email) VALUES (?, ?, ?, ?, ?)',
-            [username.trim(), hashedPassword, role, full_name || null, email || null]
+            [username.trim(), hashedPassword, role, full_name.trim(), email.trim()]
         );
         res.status(201).json({ message: 'User created successfully', user_id: result.insertId });
     } catch (err) {
@@ -41,7 +42,7 @@ router.post('/register', verifyToken, requireRole('admin'), async (req, res) => 
     }
 });
 
-// 2. Login (Generic 401 to prevent user enumeration)
+// 2. Login (Generic 401 to prevent user enumeration & checks account_status)
 router.post('/login', async (req, res) => {
     const { username, password } = req.body;
 
@@ -56,8 +57,8 @@ router.post('/login', async (req, res) => {
         }
 
         const user = rows[0];
-        if (user.is_active === 0) {
-            return res.status(403).json({ error: 'Account is deactivated. Contact admin.' });
+        if (user.account_status !== 'active') {
+            return res.status(403).json({ error: 'Account is inactive. Contact admin.' });
         }
 
         const isMatch = await bcrypt.compare(password, user.password_hash);
@@ -90,7 +91,7 @@ router.post('/login', async (req, res) => {
 router.get('/users', verifyToken, requireRole('admin'), async (req, res) => {
     try {
         const [rows] = await db.execute(
-            'SELECT user_id, username, role, full_name, email, is_active, created_at FROM app_user ORDER BY user_id DESC'
+            'SELECT user_id, username, role, full_name, email, account_status FROM app_user ORDER BY user_id DESC'
         );
         res.json(rows);
     } catch (err) {
@@ -98,13 +99,16 @@ router.get('/users', verifyToken, requireRole('admin'), async (req, res) => {
     }
 });
 
-// 4. Update user details / role / password (Admin only)
+// 4. Update user details / role / password / status (Admin only)
 router.patch('/users/:id', verifyToken, requireRole('admin'), async (req, res) => {
     const { id } = req.params;
-    const { role, full_name, email, password } = req.body;
+    const { role, full_name, email, password, account_status } = req.body;
 
     if (role && !VALID_ROLES.includes(role)) {
         return res.status(400).json({ error: `Invalid role. Allowed roles: ${VALID_ROLES.join(', ')}` });
+    }
+    if (account_status && !['active', 'inactive'].includes(account_status)) {
+        return res.status(400).json({ error: "account_status must be 'active' or 'inactive'" });
     }
     if (password && String(password).length < 6) {
         return res.status(400).json({ error: 'Password must be at least 6 characters long' });
@@ -120,11 +124,15 @@ router.patch('/users/:id', verifyToken, requireRole('admin'), async (req, res) =
         }
         if (full_name !== undefined) {
             updates.push('full_name = ?');
-            params.push(full_name);
+            params.push(full_name.trim());
         }
         if (email !== undefined) {
             updates.push('email = ?');
-            params.push(email);
+            params.push(email.trim());
+        }
+        if (account_status !== undefined) {
+            updates.push('account_status = ?');
+            params.push(account_status);
         }
         if (password !== undefined) {
             const hashedPassword = await bcrypt.hash(password, 10);
@@ -161,7 +169,7 @@ router.patch('/users/:id/deactivate', verifyToken, requireRole('admin'), async (
 
     try {
         const [result] = await db.execute(
-            'UPDATE app_user SET is_active = 0 WHERE user_id = ?',
+            "UPDATE app_user SET account_status = 'inactive' WHERE user_id = ?",
             [id]
         );
         if (result.affectedRows === 0) {
@@ -173,7 +181,7 @@ router.patch('/users/:id/deactivate', verifyToken, requireRole('admin'), async (
     }
 });
 
-// 6. Logout (Client clears JWT token)
+// 6. Logout
 router.post('/logout', verifyToken, (req, res) => {
     res.json({ message: 'Logged out successfully. Please discard the token on client.' });
 });
