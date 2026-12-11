@@ -8,10 +8,18 @@ const { verifyToken, requireRole } = require('../middleware');
 // ==========================================
 router.post('/farmers', verifyToken, requireRole('collection_officer', 'admin'), async (req, res) => {
     const { name, phone, NID, land_area, subsidy_card_no, upazila, district_id } = req.body;
+
+    if (!name || !phone || !NID || !district_id) {
+        return res.status(400).json({ error: 'name, phone, NID, and district_id are required' });
+    }
+    if (land_area !== undefined && Number(land_area) < 0) {
+        return res.status(400).json({ error: 'land_area cannot be negative' });
+    }
+
     try {
         const [result] = await db.execute(
             'INSERT INTO farmer (name, phone, NID, land_area, subsidy_card_no, upazila, district_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [name, phone, NID, land_area, subsidy_card_no, upazila, district_id]
+            [name.trim(), phone.trim(), NID.trim(), land_area || 0, subsidy_card_no || null, upazila || null, district_id]
         );
         res.status(201).json({ message: 'Farmer registered', farmer_id: result.insertId });
     } catch (err) {
@@ -42,14 +50,21 @@ router.get('/farmers/:id', verifyToken, async (req, res) => {
     }
 });
 
-// Wholesaler profile (needed before Member 2 can place orders)
+// Fixed Wholesaler profile matching exact DB columns (user_id, name, phone, business_name, credit_limit)
 router.post('/wholesalers', verifyToken, requireRole('admin'), async (req, res) => {
-    const { user_id, business_name, trade_license, phone, address, credit_limit } = req.body;
+    const { user_id, name, phone, business_name, credit_limit } = req.body;
+
+    if (!user_id || !name || !phone || !business_name) {
+        return res.status(400).json({ error: 'user_id, name, phone, and business_name are required' });
+    }
+    if (credit_limit !== undefined && Number(credit_limit) < 0) {
+        return res.status(400).json({ error: 'credit_limit cannot be negative' });
+    }
+
     try {
         const [result] = await db.execute(
-            `INSERT INTO wholesaler (user_id, business_name, trade_license, phone, address, credit_limit)
-             VALUES (?, ?, ?, ?, ?, ?)`,
-            [user_id, business_name, trade_license || null, phone || null, address || null, credit_limit || 0]
+            'INSERT INTO wholesaler (user_id, name, phone, business_name, credit_limit) VALUES (?, ?, ?, ?, ?)',
+            [user_id, name.trim(), phone.trim(), business_name.trim(), credit_limit || 0]
         );
         res.status(201).json({ message: 'Wholesaler profile created', wholesaler_id: result.insertId });
     } catch (err) {
@@ -62,6 +77,14 @@ router.post('/wholesalers', verifyToken, requireRole('admin'), async (req, res) 
 // ==========================================
 router.post('/subsidy/quota', verifyToken, requireRole('admin'), async (req, res) => {
     const { farmer_id, item_type, quota_quantity, season } = req.body;
+
+    if (!farmer_id || !item_type || !quota_quantity || !season) {
+        return res.status(400).json({ error: 'farmer_id, item_type, quota_quantity, and season are required' });
+    }
+    if (Number(quota_quantity) <= 0) {
+        return res.status(400).json({ error: 'quota_quantity must be greater than 0' });
+    }
+
     const conn = await db.getConnection();
     try {
         await conn.beginTransaction();
@@ -73,7 +96,7 @@ router.post('/subsidy/quota', verifyToken, requireRole('admin'), async (req, res
 
         await conn.execute(
             'INSERT INTO subsidy_quota (farmer_id, quota_id, item_type, quota_quantity, season) VALUES (?, ?, ?, ?, ?)',
-            [farmer_id, r.next_id, item_type, quota_quantity, season]
+            [farmer_id, r.next_id, item_type.trim(), quota_quantity, season.trim()]
         );
 
         await conn.commit();
@@ -88,6 +111,14 @@ router.post('/subsidy/quota', verifyToken, requireRole('admin'), async (req, res
 
 router.post('/subsidy/issue', verifyToken, requireRole('subsidy_dealer'), async (req, res) => {
     const { farmer_id, quota_id, issue_date, quantity } = req.body;
+
+    if (!farmer_id || !quota_id || !quantity) {
+        return res.status(400).json({ error: 'farmer_id, quota_id, and quantity are required' });
+    }
+    if (Number(quantity) <= 0) {
+        return res.status(400).json({ error: 'quantity must be greater than 0' });
+    }
+
     const conn = await db.getConnection();
     try {
         await conn.beginTransaction();
@@ -152,6 +183,18 @@ router.post('/lots/intake', verifyToken, requireRole('collection_officer'), asyn
         initial_grade,
         initial_moisture_pct
     } = req.body;
+
+    if (!farmer_id || !crop_id || !warehouse_id || !weight_kg || !harvest_date || !shelf_life_days || !initial_grade || initial_moisture_pct === undefined) {
+        return res.status(400).json({
+            error: 'farmer_id, crop_id, warehouse_id, weight_kg, harvest_date, shelf_life_days, initial_grade, and initial_moisture_pct are required'
+        });
+    }
+    if (Number(weight_kg) <= 0 || Number(shelf_life_days) <= 0) {
+        return res.status(400).json({ error: 'weight_kg and shelf_life_days must be greater than 0' });
+    }
+    if (Number(initial_moisture_pct) < 0 || Number(initial_moisture_pct) > 100) {
+        return res.status(400).json({ error: 'initial_moisture_pct must be between 0 and 100' });
+    }
 
     const conn = await db.getConnection();
     try {
@@ -245,8 +288,15 @@ router.get('/lots/:id', verifyToken, async (req, res) => {
 router.post('/lots/:lot_id/inspect', verifyToken, requireRole('quality_inspector'), async (req, res) => {
     const { lot_id } = req.params;
     const { verified_grade, verified_moisture_pct, is_approved, is_spoiled } = req.body;
-    const conn = await db.getConnection();
 
+    if (!verified_grade || verified_moisture_pct === undefined || is_approved === undefined) {
+        return res.status(400).json({ error: 'verified_grade, verified_moisture_pct, and is_approved are required' });
+    }
+    if (Number(verified_moisture_pct) < 0 || Number(verified_moisture_pct) > 100) {
+        return res.status(400).json({ error: 'verified_moisture_pct must be between 0 and 100' });
+    }
+
+    const conn = await db.getConnection();
     try {
         await conn.beginTransaction();
 
@@ -277,11 +327,15 @@ router.post('/lots/:lot_id/inspect', verifyToken, requireRole('quality_inspector
 });
 
 // ==========================================
-// 5. COLD-CHAIN TEMPERATURE MONITORING
+// 5. COLD-CHAIN TEMPERATURE MONITORING (Warehouse & Trips)
 // ==========================================
 router.post('/warehouses/:warehouse_id/temperature', verifyToken, requireRole('warehouse_manager', 'quality_inspector'), async (req, res) => {
     const { warehouse_id } = req.params;
     const { temp_c } = req.body;
+
+    if (temp_c === undefined || isNaN(Number(temp_c))) {
+        return res.status(400).json({ error: 'Valid numeric temp_c is required' });
+    }
 
     try {
         await db.execute(
@@ -289,7 +343,6 @@ router.post('/warehouses/:warehouse_id/temperature', verifyToken, requireRole('w
             [warehouse_id, temp_c]
         );
 
-        // Compare against active cold-chain crops stored in this warehouse
         const [flaggedCrops] = await db.execute(
             `SELECT DISTINCT c.crop_name, c.safe_min_c, c.safe_max_c
                FROM stored_at s
@@ -318,6 +371,57 @@ router.get('/warehouses/:warehouse_id/temperature', verifyToken, async (req, res
         const [rows] = await db.execute(
             'SELECT * FROM temperature_reading WHERE warehouse_id = ? ORDER BY reading_id DESC LIMIT 50',
             [req.params.warehouse_id]
+        );
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ error: err.sqlMessage || err.message });
+    }
+});
+
+// Trip / Refrigerated Truck Temperature Monitoring
+router.post('/trips/:trip_id/temperature', verifyToken, requireRole('logistics_officer', 'quality_inspector', 'warehouse_manager'), async (req, res) => {
+    const { trip_id } = req.params;
+    const { temp_c } = req.body;
+
+    if (temp_c === undefined || isNaN(Number(temp_c))) {
+        return res.status(400).json({ error: 'Valid numeric temp_c is required' });
+    }
+
+    try {
+        await db.execute(
+            'INSERT INTO temperature_reading (trip_id, temp_c) VALUES (?, ?)',
+            [trip_id, temp_c]
+        );
+
+        // Check crops carried in orders linked to this trip
+        const [flaggedCrops] = await db.execute(
+            `SELECT DISTINCT c.crop_name, c.safe_min_c, c.safe_max_c
+               FROM trip t
+               JOIN customer_order o ON o.trip_id = t.trip_id
+               JOIN order_item oi ON oi.order_id = o.order_id
+               JOIN crop c ON c.crop_id = oi.crop_id
+              WHERE t.trip_id = ?
+                AND c.requires_cold_chain = 1
+                AND (? < c.safe_min_c OR ? > c.safe_max_c)`,
+            [trip_id, temp_c, temp_c]
+        );
+
+        const is_flagged = flaggedCrops.length > 0;
+        res.status(201).json({
+            message: is_flagged ? 'ALERT: Trip temperature outside safe range!' : 'Trip temperature normal',
+            is_flagged,
+            affected_crops: flaggedCrops
+        });
+    } catch (err) {
+        res.status(400).json({ error: err.sqlMessage || err.message });
+    }
+});
+
+router.get('/trips/:trip_id/temperature', verifyToken, async (req, res) => {
+    try {
+        const [rows] = await db.execute(
+            'SELECT * FROM temperature_reading WHERE trip_id = ? ORDER BY reading_id DESC LIMIT 50',
+            [req.params.trip_id]
         );
         res.json(rows);
     } catch (err) {
