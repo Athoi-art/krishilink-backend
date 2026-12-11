@@ -9,17 +9,17 @@ const { verifyToken, requireRole } = require('../middleware');
 router.post('/farmers', verifyToken, requireRole('collection_officer', 'admin'), async (req, res) => {
     const { name, phone, NID, land_area, subsidy_card_no, upazila, district_id } = req.body;
 
-    if (!name || !phone || !NID || !district_id) {
-        return res.status(400).json({ error: 'name, phone, NID, and district_id are required' });
+    if (!name || !phone || !NID || land_area === undefined || !upazila || !district_id) {
+        return res.status(400).json({ error: 'name, phone, NID, land_area, upazila, and district_id are required' });
     }
-    if (land_area !== undefined && Number(land_area) < 0) {
-        return res.status(400).json({ error: 'land_area cannot be negative' });
+    if (Number(land_area) <= 0) {
+        return res.status(400).json({ error: 'land_area must be greater than 0' });
     }
 
     try {
         const [result] = await db.execute(
             'INSERT INTO farmer (name, phone, NID, land_area, subsidy_card_no, upazila, district_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [name.trim(), phone.trim(), NID.trim(), land_area || 0, subsidy_card_no || null, upazila || null, district_id]
+            [name.trim(), phone.trim(), NID.trim(), land_area, subsidy_card_no || null, upazila.trim(), district_id]
         );
         res.status(201).json({ message: 'Farmer registered', farmer_id: result.insertId });
     } catch (err) {
@@ -50,7 +50,7 @@ router.get('/farmers/:id', verifyToken, async (req, res) => {
     }
 });
 
-// Fixed Wholesaler profile matching exact DB columns (user_id, name, phone, business_name, credit_limit)
+// Wholesaler profile matching exact DB columns (user_id, name, phone, business_name, credit_limit)
 router.post('/wholesalers', verifyToken, requireRole('admin'), async (req, res) => {
     const { user_id, name, phone, business_name, credit_limit } = req.body;
 
@@ -378,8 +378,8 @@ router.get('/warehouses/:warehouse_id/temperature', verifyToken, async (req, res
     }
 });
 
-// Trip / Refrigerated Truck Temperature Monitoring
-router.post('/trips/:trip_id/temperature', verifyToken, requireRole('logistics_officer', 'quality_inspector', 'warehouse_manager'), async (req, res) => {
+// Trip / Refrigerated Truck Temperature Monitoring (Uses `dispatcher` and `orders` table)
+router.post('/trips/:trip_id/temperature', verifyToken, requireRole('dispatcher', 'quality_inspector', 'warehouse_manager'), async (req, res) => {
     const { trip_id } = req.params;
     const { temp_c } = req.body;
 
@@ -393,11 +393,10 @@ router.post('/trips/:trip_id/temperature', verifyToken, requireRole('logistics_o
             [trip_id, temp_c]
         );
 
-        // Check crops carried in orders linked to this trip
         const [flaggedCrops] = await db.execute(
             `SELECT DISTINCT c.crop_name, c.safe_min_c, c.safe_max_c
                FROM trip t
-               JOIN customer_order o ON o.trip_id = t.trip_id
+               JOIN orders o ON o.trip_id = t.trip_id
                JOIN order_item oi ON oi.order_id = o.order_id
                JOIN crop c ON c.crop_id = oi.crop_id
               WHERE t.trip_id = ?
