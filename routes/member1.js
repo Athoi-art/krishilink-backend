@@ -1,9 +1,12 @@
-﻿const express = require('express');
+const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const { verifyToken, requireRole } = require('../middleware');
 
-router.post('/farmers', verifyToken, requireRole('collection_officer'), async (req, res) => {
+// ==========================================
+// 1. FARMER & WHOLESALER PROFILES
+// ==========================================
+router.post('/farmers', verifyToken, requireRole('collection_officer', 'admin'), async (req, res) => {
     const { name, phone, NID, land_area, subsidy_card_no, upazila, district_id } = req.body;
     try {
         const [result] = await db.execute(
@@ -16,65 +19,181 @@ router.post('/farmers', verifyToken, requireRole('collection_officer'), async (r
     }
 });
 
-router.post('/subsidy/quota', verifyToken, requireRole('admin'), async (req, res) => {
-    const { farmer_id, season, input_type, allocated_qty } = req.body;
+router.get('/farmers', verifyToken, async (req, res) => {
+    try {
+        const [rows] = await db.execute(
+            `SELECT f.*, d.district_name, d.division
+               FROM farmer f
+               LEFT JOIN district d ON d.district_id = f.district_id`
+        );
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ error: err.sqlMessage || err.message });
+    }
+});
+
+router.get('/farmers/:id', verifyToken, async (req, res) => {
+    try {
+        const [rows] = await db.execute('SELECT * FROM farmer WHERE farmer_id = ?', [req.params.id]);
+        if (rows.length === 0) return res.status(404).json({ error: 'Farmer not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.sqlMessage || err.message });
+    }
+});
+
+// Wholesaler profile (needed before Member 2 can place orders)
+router.post('/wholesalers', verifyToken, requireRole('admin'), async (req, res) => {
+    const { user_id, business_name, trade_license, phone, address, credit_limit } = req.body;
     try {
         const [result] = await db.execute(
-            'INSERT INTO subsidy_quota (farmer_id, season, input_type, allocated_qty) VALUES (?, ?, ?, ?)',
-            [farmer_id, season, input_type, allocated_qty]
+            `INSERT INTO wholesaler (user_id, business_name, trade_license, phone, address, credit_limit)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [user_id, business_name, trade_license || null, phone || null, address || null, credit_limit || 0]
         );
-        res.status(201).json({ message: 'Quota created', quota_id: result.insertId });
+        res.status(201).json({ message: 'Wholesaler profile created', wholesaler_id: result.insertId });
     } catch (err) {
         res.status(400).json({ error: err.sqlMessage || err.message });
+    }
+});
+
+// ==========================================
+// 2. SUBSIDY QUOTA & ISSUE (Weak Entities)
+// ==========================================
+router.post('/subsidy/quota', verifyToken, requireRole('admin'), async (req, res) => {
+    const { farmer_id, item_type, quota_quantity, season } = req.body;
+    const conn = await db.getConnection();
+    try {
+        await conn.beginTransaction();
+
+        const [[r]] = await conn.execute(
+            'SELECT COALESCE(MAX(quota_id), 0) + 1 AS next_id FROM subsidy_quota WHERE farmer_id = ? FOR UPDATE',
+            [farmer_id]
+        );
+
+        await conn.execute(
+            'INSERT INTO subsidy_quota (farmer_id, quota_id, item_type, quota_quantity, season) VALUES (?, ?, ?, ?, ?)',
+            [farmer_id, r.next_id, item_type, quota_quantity, season]
+        );
+
+        await conn.commit();
+        res.status(201).json({ message: 'Quota created', farmer_id, quota_id: r.next_id });
+    } catch (err) {
+        await conn.rollback();
+        res.status(400).json({ error: err.sqlMessage || err.message });
+    } finally {
+        conn.release();
     }
 });
 
 router.post('/subsidy/issue', verifyToken, requireRole('subsidy_dealer'), async (req, res) => {
-    const { farmer_id, quota_id, issue_no, issue_date, quantity } = req.body;
-    try {
-        await db.execute(
-            'INSERT INTO subsidy_issue (farmer_id, quota_id, issue_no, issue_date, quantity, issued_by) VALUES (?, ?, ?, ?, ?, ?)',
-            [farmer_id, quota_id, issue_no, issue_date, quantity, req.user.user_id]
-        );
-        res.status(201).json({ message: 'Subsidy issued successfully' });
-    } catch (err) {
-        res.status(400).json({ error: err.sqlMessage || err.message });
-    }
-});
-
-router.post('/lots/intake', verifyToken, requireRole('collection_officer'), async (req, res) => {
-    const { farmer_id, crop_id, harvest_date, initial_qty, unit_price, warehouse_id } = req.body;
+    const { farmer_id, quota_id, issue_date, quantity } = req.body;
     const conn = await db.getConnection();
-
     try {
         await conn.beginTransaction();
 
-        const [whRows] = await conn.execute(
-            'SELECT total_capacity FROM warehouse WHERE warehouse_id = ? FOR UPDATE',
-            [warehouse_id]
-        );
-        if (whRows.length === 0) throw new Error('Warehouse not found');
-
-        const [stockRows] = await conn.execute(
-            'SELECT COALESCE(SUM(current_qty), 0) AS used_capacity FROM stored_at WHERE warehouse_id = ?',
-            [warehouse_id]
+        const [[r]] = await conn.execute(
+            'SELECT COALESCE(MAX(issue_no), 0) + 1 AS next_no FROM subsidy_issue WHERE farmer_id = ? AND quota_id = ? FOR UPDATE',
+            [farmer_id, quota_id]
         );
 
-        const remainingCapacity = Number(whRows[0].total_capacity) - Number(stockRows[0].used_capacity);
-        if (Number(initial_qty) > remainingCapacity) {
-            throw new Error(`Warehouse capacity exceeded. Remaining space: ${remainingCapacity}`);
+        // DB trigger `trg_subsidy_quota` automatically blocks if quota exceeded
+        await conn.execute(
+            'INSERT INTO subsidy_issue (farmer_id, quota_id, issue_no, issue_date, quantity, issued_by) VALUES (?, ?, ?, COALESCE(?, CURDATE()), ?, ?)',
+            [farmer_id, quota_id, r.next_no, issue_date || null, quantity, req.user.user_id]
+        );
+
+        await conn.commit();
+        res.status(201).json({ message: 'Subsidy issued successfully', issue_no: r.next_no });
+    } catch (err) {
+        await conn.rollback();
+        res.status(400).json({ error: err.sqlMessage || err.message });
+    } finally {
+        conn.release();
+    }
+});
+
+router.get('/subsidy/remaining/:farmer_id', verifyToken, async (req, res) => {
+    try {
+        const [rows] = await db.execute('SELECT * FROM v_remaining_quota WHERE farmer_id = ?', [req.params.farmer_id]);
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ error: err.sqlMessage || err.message });
+    }
+});
+
+router.get('/subsidy/history/:farmer_id', verifyToken, async (req, res) => {
+    try {
+        const [rows] = await db.execute(
+            `SELECT si.*, sq.item_type, sq.season
+               FROM subsidy_issue si
+               JOIN subsidy_quota sq ON sq.farmer_id = si.farmer_id AND sq.quota_id = si.quota_id
+              WHERE si.farmer_id = ?
+              ORDER BY si.issue_date DESC`,
+            [req.params.farmer_id]
+        );
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ error: err.sqlMessage || err.message });
+    }
+});
+
+// ==========================================
+// 3. CROP INTAKE & LOT CREATION
+// ==========================================
+router.post('/lots/intake', verifyToken, requireRole('collection_officer'), async (req, res) => {
+    const {
+        farmer_id,
+        crop_id,
+        warehouse_id,
+        weight_kg,
+        harvest_date,
+        shelf_life_days,
+        initial_grade,
+        initial_moisture_pct
+    } = req.body;
+
+    const conn = await db.getConnection();
+    try {
+        await conn.beginTransaction();
+
+        // Cold-chain validation check
+        const [[chk]] = await conn.execute(
+            `SELECT c.requires_cold_chain, w.warehouse_type
+               FROM crop c
+               JOIN warehouse w ON w.warehouse_id = ?
+              WHERE c.crop_id = ?`,
+            [warehouse_id, crop_id]
+        );
+        if (!chk) throw new Error('Crop or warehouse not found');
+        if (chk.requires_cold_chain && chk.warehouse_type !== 'cold') {
+            throw new Error('Cold-chain violation: This crop requires a cold storage warehouse');
         }
 
         const [lotResult] = await conn.execute(
-            `INSERT INTO lot (farmer_id, crop_id, harvest_date, initial_qty, available_qty, unit_price, status, created_by)
-             VALUES (?, ?, ?, ?, ?, ?, 'Pending_Inspection', ?)`,
-            [farmer_id, crop_id, harvest_date, initial_qty, initial_qty, unit_price, req.user.user_id]
+            `INSERT INTO lot (
+                farmer_id, crop_id, recorded_by, intake_warehouse_id,
+                weight_kg, harvest_date, intake_date, shelf_life_days,
+                initial_grade, initial_moisture_pct
+             ) VALUES (?, ?, ?, ?, ?, ?, CURDATE(), ?, ?, ?)`,
+            [
+                farmer_id,
+                crop_id,
+                req.user.user_id,
+                warehouse_id,
+                weight_kg,
+                harvest_date,
+                shelf_life_days,
+                initial_grade,
+                initial_moisture_pct
+            ]
         );
         const lot_id = lotResult.insertId;
 
+        // DB trigger `trg_capacity` automatically enforces warehouse capacity limit
         await conn.execute(
-            'INSERT INTO stored_at (lot_id, warehouse_id, current_qty, stored_date) VALUES (?, ?, ?, NOW())',
-            [lot_id, warehouse_id, initial_qty]
+            'INSERT INTO stored_at (lot_id, warehouse_id, quantity) VALUES (?, ?, ?)',
+            [lot_id, warehouse_id, weight_kg]
         );
 
         await conn.commit();
@@ -87,28 +206,68 @@ router.post('/lots/intake', verifyToken, requireRole('collection_officer'), asyn
     }
 });
 
+router.get('/lots', verifyToken, async (req, res) => {
+    try {
+        const [rows] = await db.execute(
+            `SELECT l.*, c.crop_name, f.name AS farmer_name, w.name AS intake_warehouse_name
+               FROM lot l
+               JOIN crop c ON c.crop_id = l.crop_id
+               JOIN farmer f ON f.farmer_id = l.farmer_id
+               JOIN warehouse w ON w.warehouse_id = l.intake_warehouse_id
+              ORDER BY l.lot_id DESC`
+        );
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ error: err.sqlMessage || err.message });
+    }
+});
+
+router.get('/lots/:id', verifyToken, async (req, res) => {
+    try {
+        const [rows] = await db.execute(
+            `SELECT l.*, c.crop_name, f.name AS farmer_name
+               FROM lot l
+               JOIN crop c ON c.crop_id = l.crop_id
+               JOIN farmer f ON f.farmer_id = l.farmer_id
+              WHERE l.lot_id = ?`,
+            [req.params.id]
+        );
+        if (rows.length === 0) return res.status(404).json({ error: 'Lot not found' });
+        res.json(rows[0]);
+    } catch (err) {
+        res.status(500).json({ error: err.sqlMessage || err.message });
+    }
+});
+
+// ==========================================
+// 4. QUALITY INSPECTION
+// ==========================================
 router.post('/lots/:lot_id/inspect', verifyToken, requireRole('quality_inspector'), async (req, res) => {
     const { lot_id } = req.params;
-    const { grade, moisture_level, defect_rate, result, remarks } = req.body;
+    const { verified_grade, verified_moisture_pct, is_approved, is_spoiled } = req.body;
     const conn = await db.getConnection();
 
     try {
         await conn.beginTransaction();
 
-        await conn.execute(
-            `INSERT INTO quality_inspection (lot_id, inspected_by, inspection_date, grade, moisture_level, defect_rate, result, remarks)
-             VALUES (?, ?, NOW(), ?, ?, ?, ?, ?)`,
-            [lot_id, req.user.user_id, grade, moisture_level, defect_rate, result, remarks]
-        );
+        const newStatus = is_spoiled ? 'spoiled' : (is_approved ? 'approved' : 'rejected');
 
-        const newStatus = result === 'Fail' ? 'Rejected' : 'Approved';
+        const [u] = await conn.execute(
+            "UPDATE lot SET status = ? WHERE lot_id = ? AND status = 'received'",
+            [newStatus, lot_id]
+        );
+        if (u.affectedRows === 0) {
+            throw new Error('Lot not found or already inspected');
+        }
+
         await conn.execute(
-            'UPDATE lot SET status = ?, grade = ? WHERE lot_id = ?',
-            [newStatus, grade, lot_id]
+            `INSERT INTO quality_inspection (lot_id, inspected_by, verified_grade, verified_moisture_pct, is_approved)
+             VALUES (?, ?, ?, ?, ?)`,
+            [lot_id, req.user.user_id, verified_grade, verified_moisture_pct, is_approved ? 1 : 0]
         );
 
         await conn.commit();
-        res.json({ message: `Inspection recorded. Lot status updated to ${newStatus}` });
+        res.json({ message: `Inspection recorded. Lot status updated to '${newStatus}'` });
     } catch (err) {
         await conn.rollback();
         res.status(400).json({ error: err.sqlMessage || err.message });
@@ -117,22 +276,52 @@ router.post('/lots/:lot_id/inspect', verifyToken, requireRole('quality_inspector
     }
 });
 
+// ==========================================
+// 5. COLD-CHAIN TEMPERATURE MONITORING
+// ==========================================
 router.post('/warehouses/:warehouse_id/temperature', verifyToken, requireRole('warehouse_manager', 'quality_inspector'), async (req, res) => {
     const { warehouse_id } = req.params;
-    const { recorded_temp } = req.body;
-    const is_flagged = Number(recorded_temp) > 8.0 ? 1 : 0;
+    const { temp_c } = req.body;
 
     try {
         await db.execute(
-            'INSERT INTO temperature_log (warehouse_id, recorded_temp, is_flagged, recorded_at, recorded_by) VALUES (?, ?, ?, NOW(), ?)',
-            [warehouse_id, recorded_temp, is_flagged, req.user.user_id]
+            'INSERT INTO temperature_reading (warehouse_id, temp_c) VALUES (?, ?)',
+            [warehouse_id, temp_c]
         );
+
+        // Compare against active cold-chain crops stored in this warehouse
+        const [flaggedCrops] = await db.execute(
+            `SELECT DISTINCT c.crop_name, c.safe_min_c, c.safe_max_c
+               FROM stored_at s
+               JOIN lot l ON l.lot_id = s.lot_id
+               JOIN crop c ON c.crop_id = l.crop_id
+              WHERE s.warehouse_id = ?
+                AND s.quantity > 0
+                AND c.requires_cold_chain = 1
+                AND (? < c.safe_min_c OR ? > c.safe_max_c)`,
+            [warehouse_id, temp_c, temp_c]
+        );
+
+        const is_flagged = flaggedCrops.length > 0;
         res.status(201).json({
-            message: is_flagged ? 'ALERT: High temperature flagged!' : 'Temperature normal',
-            is_flagged
+            message: is_flagged ? 'ALERT: Temperature outside safe range for stored crops!' : 'Temperature normal',
+            is_flagged,
+            affected_crops: flaggedCrops
         });
     } catch (err) {
         res.status(400).json({ error: err.sqlMessage || err.message });
+    }
+});
+
+router.get('/warehouses/:warehouse_id/temperature', verifyToken, async (req, res) => {
+    try {
+        const [rows] = await db.execute(
+            'SELECT * FROM temperature_reading WHERE warehouse_id = ? ORDER BY reading_id DESC LIMIT 50',
+            [req.params.warehouse_id]
+        );
+        res.json(rows);
+    } catch (err) {
+        res.status(500).json({ error: err.sqlMessage || err.message });
     }
 });
 
