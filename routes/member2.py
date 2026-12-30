@@ -472,3 +472,23 @@ def cancel_order(oid):
 
     with_tx(run)
     return jsonify({"message": "Order cancelled and stock released"})
+
+
+
+# Lots that are expired or expiring soon
+@member2_bp.route("/inventory/expiring", methods=["GET"])
+@verify_token
+@require_role(*STAFF)
+@handle
+def expiring_lots():
+    days = request.args.get("days", 7, type=int)
+    rows = read_query(f"""
+        SELECT s.lot_id, c.crop_name, s.warehouse_id, s.quantity,
+               {EXPIRY_SQL} AS expiry_date
+          FROM stored_at s
+          JOIN lot l ON l.lot_id = s.lot_id
+          JOIN crop c ON c.crop_id = l.crop_id
+         WHERE s.quantity > 0
+           AND {EXPIRY_SQL} <= DATE_ADD(CURDATE(), INTERVAL %s DAY)
+         ORDER BY expiry_date""", (days,))
+    return jsonify(ser(rows))
