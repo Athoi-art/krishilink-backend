@@ -107,7 +107,6 @@ def with_tx(fn):
         raise
     finally:
         cur.close()
-        pass
         conn.close()
 
 
@@ -571,3 +570,86 @@ def transfer_stock():
 @handle
 def transfer_history():
     return jsonify(ser(read_query("SELECT * FROM transfer ORDER BY transfer_id DESC")))
+
+
+# ===============================================================
+# 5. PRICE RULES (with history) AND CREDIT LIMIT
+# ===============================================================
+
+@member2_bp.route("/price-rules", methods=["GET"])
+@verify_token
+@handle
+def list_price_rules():
+    return jsonify(ser(read_query("SELECT * FROM price_rule ORDER BY crop_id, district_id, effective_from")))
+
+
+# Add or change a ceiling price. The old rule is closed, never overwritten.
+@member2_bp.route("/price-rules", methods=["POST"])
+@verify_token
+@require_role("admin")
+@handle
+def set_price_rule():
+    d = body()
+    crop_id, district_id = d.get("crop_id"), d.get("district_id")
+    price = to_num(d.get("ceiling_price"))
+    try:
+        start = date.fromisoformat(str(d.get("effective_from") or date.today()))
+    except ValueError:
+        raise HttpError(400, "effective_from must be YYYY-MM-DD")
+    if not crop_id or not district_id or not price > 0:
+        raise HttpError(400, "crop_id, district_id and ceiling_price (>0) required")
+
+    def run(cur):
+        old = one(cur, """SELECT rate_id, ceiling_price, effective_from FROM price_rule
+            WHERE crop_id=%s AND district_id=%s ORDER BY effective_from DESC LIMIT 1 FOR UPDATE""",
+                  (crop_id, district_id))
+        if old:
+            if start <= old["effective_from"]:
+                raise HttpError(409, f"effective_from must be after {old['effective_from']}")
+            cur.execute("UPDATE price_rule SET effective_to = DATE_SUB(%s, INTERVAL 1 DAY) WHERE rate_id=%s",
+                        (start, old["rate_id"]))
+        cur.execute("""INSERT INTO price_rule (crop_id, district_id, ceiling_price, effective_from)
+            VALUES (%s,%s,%s,%s)""", (crop_id, district_id, price, start))
+        rate_id = cur.lastrowid
+        cur.execute("""INSERT INTO audit_log (user_id, rate_id, entity_name, action_type, field_name,
+            old_value, new_value) VALUES (%s,%s,'price_rule',%s,'ceiling_price',%s,%s)""",
+                    (uid(), rate_id, "UPDATE" if old else "INSERT",
+                     str(old["ceiling_price"]) if old else None, str(price)))
+        return rate_id
+
+    rate_id = with_tx(run)
+    return jsonify({"rate_id": rate_id, "message": "Price rule saved"}), 201
+
+
+@member2_bp.route("/price-rules/history", methods=["GET"])
+@verify_token
+@require_role("admin")
+@handle
+def price_history():
+    return jsonify(ser(read_query("""
+        SELECT p.rate_id, p.crop_id, p.district_id, a.old_value, a.new_value,
+               p.effective_from, u.full_name AS changed_by, a.changed_at
+          FROM audit_log a
+          JOIN price_rule p ON p.rate_id = a.rate_id
+          JOIN app_user u ON u.user_id = a.user_id
+         WHERE a.entity_name = 'price_rule'
+         ORDER BY a.log_id""")))
+
+
+@member2_bp.route("/wholesalers/<int:whid>/credit-limit", methods=["PUT"])
+@verify_token
+@require_role("admin")
+@handle
+def set_credit_limit(whid):
+    raw = body().get("credit_limit")
+    limit = to_num(raw)
+    if raw is None or not limit >= 0:
+        raise HttpError(400, "credit_limit (0 or more) required")
+
+    def run(cur):
+        if not one(cur, "SELECT wholesaler_id FROM wholesaler WHERE wholesaler_id=%s FOR UPDATE", (whid,)):
+            raise HttpError(404, "Wholesaler not found")
+        cur.execute("UPDATE wholesaler SET credit_limit=%s WHERE wholesaler_id=%s", (limit, whid))
+
+    with_tx(run)
+    return jsonify({"message": "Credit limit updated"})
