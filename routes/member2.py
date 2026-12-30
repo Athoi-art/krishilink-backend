@@ -96,7 +96,7 @@ def read_query(sql, params=()):
 
 def with_tx(fn):
     conn = get_conn()
-    conn.autocommit = False
+    conn.start_transaction()
     cur = conn.cursor(dictionary=True)
     try:
         out = fn(cur)
@@ -107,7 +107,7 @@ def with_tx(fn):
         raise
     finally:
         cur.close()
-        conn.autocommit = True
+        pass
         conn.close()
 
 
