@@ -492,3 +492,82 @@ def expiring_lots():
            AND {EXPIRY_SQL} <= DATE_ADD(CURDATE(), INTERVAL %s DAY)
          ORDER BY expiry_date""", (days,))
     return jsonify(ser(rows))
+
+
+# ===============================================================
+# 4. STOCK-IN AND TRANSFER
+# ===============================================================
+
+def check_storage(cur, lot_id, wid):
+    w = one(cur, "SELECT warehouse_type FROM warehouse WHERE warehouse_id=%s FOR UPDATE", (wid,))
+    if not w:
+        raise HttpError(404, "Warehouse not found")
+    c = one(cur, """SELECT c.requires_cold_chain FROM lot l
+        JOIN crop c ON c.crop_id = l.crop_id WHERE l.lot_id=%s""", (lot_id,))
+    if not c:
+        raise HttpError(404, "Lot not found")
+    if c["requires_cold_chain"] and w["warehouse_type"] != "cold":
+        raise HttpError(409, "This crop needs cold storage")
+
+
+def add_stock(cur, lot_id, wid, qty):
+    cur.execute("""INSERT INTO stored_at (lot_id, warehouse_id, quantity) VALUES (%s,%s,%s)
+        ON DUPLICATE KEY UPDATE quantity = quantity + VALUES(quantity)""", (lot_id, wid, qty))
+
+
+@member2_bp.route("/inventory/stock-in", methods=["POST"])
+@verify_token
+@require_role(*WH)
+@handle
+def stock_in():
+    d = body()
+    lot_id, wid = d.get("lot_id"), d.get("warehouse_id")
+
+    def run(cur):
+        lot = one(cur, "SELECT weight_kg, status FROM lot WHERE lot_id=%s FOR UPDATE", (lot_id,))
+        if not lot or lot["status"] in ("rejected", "spoiled"):
+            raise HttpError(409, "Lot not found or not usable")
+        check_storage(cur, lot_id, wid)
+        if one(cur, "SELECT 1 AS x FROM stored_at WHERE lot_id=%s LIMIT 1", (lot_id,)):
+            raise HttpError(409, "Lot is already stored")
+        add_stock(cur, lot_id, wid, lot["weight_kg"])
+
+    with_tx(run)
+    return jsonify({"message": "Lot stored"}), 201
+
+
+@member2_bp.route("/inventory/transfer", methods=["POST"])
+@verify_token
+@require_role(*WH)
+@handle
+def transfer_stock():
+    d = body()
+    lot_id = d.get("lot_id")
+    src, dst = d.get("from_warehouse_id"), d.get("to_warehouse_id")
+    qty = to_num(d.get("quantity"))
+    if not lot_id or not src or not dst or src == dst or not qty > 0:
+        raise HttpError(400, "lot_id, two different warehouses and quantity (>0) required")
+
+    def run(cur):
+        check_storage(cur, lot_id, dst)
+        s = one(cur, "SELECT quantity FROM stored_at WHERE lot_id=%s AND warehouse_id=%s FOR UPDATE",
+                (lot_id, src))
+        if not s or s["quantity"] < qty:
+            raise HttpError(409, "Not enough stock in source warehouse")
+        cur.execute("UPDATE stored_at SET quantity = quantity - %s WHERE lot_id=%s AND warehouse_id=%s",
+                    (qty, lot_id, src))
+        add_stock(cur, lot_id, dst, qty)
+        cur.execute("""INSERT INTO transfer (lot_id, from_warehouse_id, to_warehouse_id,
+            quantity, transfer_date, status) VALUES (%s,%s,%s,%s,NOW(),'completed')""",
+            (lot_id, src, dst, qty))
+
+    with_tx(run)
+    return jsonify({"message": "Stock transferred"})
+
+
+@member2_bp.route("/inventory/transfers", methods=["GET"])
+@verify_token
+@require_role(*STAFF)
+@handle
+def transfer_history():
+    return jsonify(ser(read_query("SELECT * FROM transfer ORDER BY transfer_id DESC")))
